@@ -6,6 +6,7 @@ import sendWebhook from '@/lib/webhook/webhook'
 import sendTelegramMessage from '@/lib/telegram/telegram'
 import PostalMime from "postal-mime";
 import * as cheerio from 'cheerio';
+import { dispatchEmailEvent } from "@/lib/mcp/events";
 import { DEFAULT_EXTRACT_RESULT } from "@/types";
 import type { Email, NewEmail } from "@/types";
 
@@ -224,6 +225,10 @@ export default async function storeEmail(
                 emailForNotify = buildVirtualEmail(base);
             }
 
+            // MCP Events：入库成功且非 spoof 才触发 email.received（内部容错，不影响收信）
+            if (shouldStore && !isSpoof && emailForNotify) {
+                await dispatchEmailEvent(env, emailForNotify);
+            }
             if (rule?.notifyTelegram === 1 && !isSpoof) {
                 await notifyTelegram(emailForNotify, env);
             }
@@ -236,6 +241,10 @@ export default async function storeEmail(
         // ---------- 兼容旧行为（未配置任何规则时） ----------
         const res = await persistEmail(base, allContent, env);
         const isSpoofLegacy = res.spoofSuspect === 1;
+        // MCP Events：legacy 路径同样触发 email.received（内部容错，不影响收信）
+        if (!isSpoofLegacy) {
+            await dispatchEmailEvent(env, res);
+        }
         if (isSpoofLegacy) {
             console.warn(`Spoof suspect email blocked from notify (legacy path): from=${res.fromAddress}`);
         }

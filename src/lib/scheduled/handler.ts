@@ -1,5 +1,6 @@
 import emailDB from '@/lib/db/email';
 import { runClassifyBatch } from '@/lib/email/classify';
+import { processDueDeliveries } from '@/lib/mcp/events';
 
 async function runAutoDelete(env: CloudflareEnv): Promise<void> {
 
@@ -43,9 +44,18 @@ export default async function scheduledHandler(
     // 分类队列消费：命中分类 cron 时走异步批量分类分支
     const classifyCron = (env.CLASSIFY_CRON || '').trim();
     if (classifyCron && controller.cron === classifyCron) {
-        await runClassifyBatch(env);
+        try {
+            await runClassifyBatch(env);
+        } finally {
+            // MCP Events webhook 重试扫描（内部容错，失败不影响分类主流程）
+            await processDueDeliveries(env);
+        }
         return;
     }
 
-    await runAutoDelete(env);
+    try {
+        await runAutoDelete(env);
+    } finally {
+        await processDueDeliveries(env);
+    }
 }
