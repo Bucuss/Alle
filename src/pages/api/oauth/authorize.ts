@@ -2,6 +2,7 @@
 // 授权范围锁死在测试收件地址，页面明示。
 import { timingSafeEqual } from 'crypto';
 import {
+  FULL_SCOPE,
   OAuthError,
   TEST_RECIPIENT,
   issueCode,
@@ -56,7 +57,9 @@ button.approve{background:#1c6b34;border-color:#1c6b34;color:#fff}
 <form class="card" method="POST" action="/api/oauth/authorize">
 <h1>授权 MCP 客户端访问 Alle</h1>
 <p><strong>${esc(p.clientName || '未命名客户端')}</strong> 请求连接你的 Alle 邮箱（回调域名 ${esc(redirectHost)}）。</p>
-<div class="scope">授权范围（锁死）：仅 <strong>${esc(TEST_RECIPIENT)}</strong> 的新邮件事件订阅与该地址邮件读取。不能读取其他邮件、不能发信、不能删除。</div>
+${p.scope === FULL_SCOPE
+    ? `<div class="scope" style="background:#fdf3e7;border-color:#ecc9a3">授权范围（正式）：<strong>完整邮箱 MCP 访问</strong>——读取全部邮件、发信、删除、事件订阅均可，服务端不做限制。只在你信任这个客户端时批准。</div>`
+    : `<div class="scope">授权范围（锁死）：仅 <strong>${esc(TEST_RECIPIENT)}</strong> 的新邮件事件订阅与该地址邮件读取。不能读取其他邮件、不能发信、不能删除。</div>`}
 ${error ? `<p class="err">${esc(error)}</p>` : ''}
 <label>Alle 用户名</label>
 <input type="text" name="username" autocomplete="username" required>

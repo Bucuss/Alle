@@ -138,3 +138,29 @@ await test('吊销 principal api_keys 行后 token 失效', async () => {
 });
 
 console.log(`${passed} tests passed`);
+
+await test('alle:full scope：授予正式 scope、principal 独立、默认仍是测试 scope', async () => {
+  const { env, db } = makeEnv();
+  const c = await oa.registerClient(env, { redirect_uris: [REDIRECT] }, NOW);
+  const verifier = randomBytes(32).toString('base64url');
+  const base = {
+    client_id: c.client_id, redirect_uri: REDIRECT, response_type: 'code',
+    code_challenge: oa.pkceChallenge(verifier), code_challenge_method: 'S256',
+  };
+  assert.equal((await oa.validateAuthorizeParams(env, base)).scope, oa.OAUTH_SCOPE);
+  const full = await oa.validateAuthorizeParams(env, { ...base, scope: oa.FULL_SCOPE });
+  assert.equal(full.scope, oa.FULL_SCOPE);
+  assert.equal(
+    (await oa.validateAuthorizeParams(env, { ...base, scope: `${oa.OAUTH_SCOPE} ${oa.FULL_SCOPE}` })).scope,
+    oa.FULL_SCOPE,
+  );
+  const code = await oa.issueCode(env, full, NOW);
+  const tokens = await oa.exchangeCode(env, {
+    code, client_id: c.client_id, redirect_uri: REDIRECT, code_verifier: verifier,
+  }, NOW);
+  assert.equal(tokens.scope, oa.FULL_SCOPE);
+  const verified = await oa.verifyAccessToken(env, tokens.access_token, NOW);
+  assert.equal(verified.scope, oa.FULL_SCOPE);
+  const names = db.prepare('SELECT name FROM api_keys').all().map((r) => r.name);
+  assert.deepEqual(names, ['oauth-full']);
+});

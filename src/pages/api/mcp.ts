@@ -14,7 +14,7 @@ import {
   subscribeWebhook,
   unsubscribeWebhook,
 } from '@/lib/mcp/events';
-import { TEST_RECIPIENT, verifyAccessToken } from '@/lib/mcp/oauth';
+import { FULL_SCOPE, TEST_RECIPIENT, verifyAccessToken } from '@/lib/mcp/oauth';
 
 import type { NextApiRequest, NextApiResponse } from 'next';
 
@@ -367,7 +367,7 @@ async function callTool(name: string, args: Record<string, unknown>, ctx: Ctx) {
 interface AuthCtx {
   env: CloudflareEnv;
   apiKeyId: number;
-  /** OAuth token 登录时为 true：权限锁死在 TEST_RECIPIENT */
+  /** OAuth 测试 scope 时为 true：权限锁死在 TEST_RECIPIENT；alle:full 与 API Key 同权 */
   oauth: boolean;
 }
 
@@ -384,7 +384,7 @@ async function authenticate(req: NextApiRequest): Promise<AuthCtx | null> {
         Math.floor(Date.now() / 1000),
       );
       if (!verified) return null;
-      return { env: env as CloudflareEnv, apiKeyId: verified.apiKeyId, oauth: true };
+      return { env: env as CloudflareEnv, apiKeyId: verified.apiKeyId, oauth: verified.scope !== FULL_SCOPE };
     } catch {
       return null; // oauth 表未迁移等：按未授权处理
     }

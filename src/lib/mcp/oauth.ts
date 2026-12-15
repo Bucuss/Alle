@@ -6,10 +6,16 @@ import { createHash, randomBytes, timingSafeEqual } from 'crypto';
 
 export const TEST_RECIPIENT = 'events-test@gear4ai.com';
 export const OAUTH_SCOPE = 'alle:test-recipient';
+/** 正式 scope：完整邮箱 MCP 访问，不做服务端限制（限制由客户端自选，用户 2026-12-16 拍板） */
+export const FULL_SCOPE = 'alle:full';
+export const SUPPORTED_SCOPES = [OAUTH_SCOPE, FULL_SCOPE];
 const ACCESS_TTL_S = 3600;
 const REFRESH_TTL_S = 30 * 24 * 3600;
 const CODE_TTL_S = 300;
-const PRINCIPAL_KEY_NAME = 'oauth-test-recipient';
+const PRINCIPAL_KEY_NAME: Record<string, string> = {
+  [OAUTH_SCOPE]: 'oauth-test-recipient',
+  [FULL_SCOPE]: 'oauth-full',
+};
 
 interface StmtLike {
   bind: (...args: unknown[]) => StmtLike;
@@ -57,7 +63,7 @@ export function protectedResourceMetadata(origin: string) {
   return {
     resource: `${origin}/api/mcp`,
     authorization_servers: [origin],
-    scopes_supported: [OAUTH_SCOPE],
+    scopes_supported: SUPPORTED_SCOPES,
     bearer_methods_supported: ['header'],
   };
 }
@@ -72,7 +78,7 @@ export function authorizationServerMetadata(origin: string) {
     grant_types_supported: ['authorization_code', 'refresh_token'],
     code_challenge_methods_supported: ['S256'],
     token_endpoint_auth_methods_supported: ['none'],
-    scopes_supported: [OAUTH_SCOPE],
+    scopes_supported: SUPPORTED_SCOPES,
     authorization_response_iss_parameter_supported: true,
   };
 }
@@ -124,7 +130,7 @@ export async function registerClient(env: OAuthEnv, body: Record<string, unknown
     grant_types: ['authorization_code', 'refresh_token'],
     response_types: ['code'],
     token_endpoint_auth_method: 'none',
-    scope: OAUTH_SCOPE,
+    scope: SUPPORTED_SCOPES.join(' '),
   };
 }
 
@@ -162,17 +168,19 @@ export async function validateAuthorizeParams(
   if (!q.code_challenge || q.code_challenge_method !== 'S256') {
     throw bad('invalid_request', '必须带 PKCE code_challenge（S256）');
   }
-  const scope = (q.scope || OAUTH_SCOPE).trim();
-  if (scope.split(/\s+/).some((s) => s !== OAUTH_SCOPE)) {
-    throw bad('invalid_scope', `只支持 scope: ${OAUTH_SCOPE}`);
+  const requested = (q.scope || OAUTH_SCOPE).trim().split(/\s+/).filter(Boolean);
+  if (requested.some((s) => !SUPPORTED_SCOPES.includes(s))) {
+    throw bad('invalid_scope', `只支持 scope: ${SUPPORTED_SCOPES.join(' / ')}`);
   }
+  // 同时请求两个 scope 时按正式 scope 授予（同意页明示）；未请求默认测试 scope
+  const scope = requested.includes(FULL_SCOPE) ? FULL_SCOPE : OAUTH_SCOPE;
   return {
     clientId,
     clientName: String(client.client_name || ''),
     redirectUri,
     state: q.state || null,
     codeChallenge: q.code_challenge,
-    scope: OAUTH_SCOPE,
+    scope,
     resource: q.resource || null,
   };
 }
@@ -188,24 +196,25 @@ export function redirectWithParams(redirectUri: string, params: Record<string, s
 // ---------- principal ----------
 
 /** OAuth token 的 principal：一行专用 api_keys（随机未知 key），在 UI 吊销它即断 OAuth。 */
-async function ensurePrincipal(env: OAuthEnv): Promise<number> {
+async function ensurePrincipal(env: OAuthEnv, scope: string): Promise<number> {
+  const keyName = PRINCIPAL_KEY_NAME[scope] || PRINCIPAL_KEY_NAME[OAUTH_SCOPE];
   const row = (await env.DB.prepare(
     'SELECT id FROM api_keys WHERE name = ? AND revoked = 0 ORDER BY id LIMIT 1',
   )
-    .bind(PRINCIPAL_KEY_NAME)
+    .bind(keyName)
     .first()) as Row | null;
   if (row) return Number(row.id);
   const raw = 'ak_' + randomBytes(24).toString('base64url');
   const res = await env.DB.prepare(
     'INSERT INTO api_keys (name, key_prefix, key_hash, created_at, revoked) VALUES (?, ?, ?, ?, 0)',
   )
-    .bind(PRINCIPAL_KEY_NAME, raw.slice(0, 11), sha256Hex(raw), new Date().toISOString())
+    .bind(keyName, raw.slice(0, 11), sha256Hex(raw), new Date().toISOString())
     .run();
   void res;
   const created = (await env.DB.prepare(
     'SELECT id FROM api_keys WHERE name = ? AND revoked = 0 ORDER BY id LIMIT 1',
   )
-    .bind(PRINCIPAL_KEY_NAME)
+    .bind(keyName)
     .first()) as Row | null;
   if (!created) throw new Error('创建 OAuth principal 失败');
   return Number(created.id);
@@ -273,7 +282,7 @@ export async function exchangeCode(
   if (!verifier || !constantTimeEqual(pkceChallenge(verifier), String(row.code_challenge))) {
     throw bad('invalid_grant', 'PKCE 校验失败');
   }
-  const apiKeyId = await ensurePrincipal(env);
+  const apiKeyId = await ensurePrincipal(env, String(row.scope));
   return issueTokens(env, String(row.client_id), apiKeyId, String(row.scope), (row.resource as string) || null, nowS);
 }
 
