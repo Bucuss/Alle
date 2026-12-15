@@ -8,6 +8,23 @@ if (process.env.NODE_ENV === 'development') {
 
 const nextConfig: NextConfig = {
   reactStrictMode: true,
+  // OAuth discovery（MCP 授权规范）：well-known 路径转到 API 路由
+  async rewrites() {
+    return [
+      {
+        source: '/.well-known/oauth-protected-resource',
+        destination: '/api/oauth/metadata?kind=protected-resource',
+      },
+      {
+        source: '/.well-known/oauth-protected-resource/api/mcp',
+        destination: '/api/oauth/metadata?kind=protected-resource',
+      },
+      {
+        source: '/.well-known/oauth-authorization-server',
+        destination: '/api/oauth/metadata?kind=authorization-server',
+      },
+    ];
+  },
 };
 
 const pwaConfig = withPWA({

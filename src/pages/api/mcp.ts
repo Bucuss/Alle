@@ -14,6 +14,7 @@ import {
   subscribeWebhook,
   unsubscribeWebhook,
 } from '@/lib/mcp/events';
+import { TEST_RECIPIENT, verifyAccessToken } from '@/lib/mcp/oauth';
 
 import type { NextApiRequest, NextApiResponse } from 'next';
 
@@ -189,7 +190,7 @@ const TOOLS: ToolDef[] = [
   },
 ];
 
-type Ctx = { env: CloudflareEnv; apiKeyId: number };
+type Ctx = { env: CloudflareEnv; apiKeyId: number; oauth?: boolean };
 
 function textResult(data: unknown) {
   return { content: [{ type: 'text', text: typeof data === 'string' ? data : JSON.stringify(data, null, 2) }] };
@@ -237,6 +238,13 @@ async function callTool(name: string, args: Record<string, unknown>, ctx: Ctx) {
     case 'get_email': {
       const row = await emailDB.getById(Number(args.id));
       if (!row) throw new Error('邮件不存在');
+      if (ctx.oauth) {
+        const to = (row.toAddress || '').toLowerCase();
+        const rcpt = (row.recipient || '').toLowerCase();
+        if (to !== TEST_RECIPIENT && !rcpt.includes(TEST_RECIPIENT)) {
+          throw new Error(`超出 OAuth 测试范围：只能读取 ${TEST_RECIPIENT} 的邮件`);
+        }
+      }
       return textResult(row);
     }
     case 'set_read_status': {
@@ -356,13 +364,34 @@ async function callTool(name: string, args: Record<string, unknown>, ctx: Ctx) {
   }
 }
 
-async function authenticate(req: NextApiRequest): Promise<{ env: CloudflareEnv; apiKeyId: number } | null> {
+interface AuthCtx {
+  env: CloudflareEnv;
+  apiKeyId: number;
+  /** OAuth token 登录时为 true：权限锁死在 TEST_RECIPIENT */
+  oauth: boolean;
+}
+
+async function authenticate(req: NextApiRequest): Promise<AuthCtx | null> {
   const h = req.headers.authorization;
   if (!h || !h.startsWith('Bearer ')) return null;
   const { env } = await getCloudflareContext();
-  const row = await apiKeyDB.verify(env as CloudflareEnv, h.slice(7).trim());
+  const raw = h.slice(7).trim();
+  if (raw.startsWith('oat_')) {
+    try {
+      const verified = await verifyAccessToken(
+        env as CloudflareEnv,
+        raw,
+        Math.floor(Date.now() / 1000),
+      );
+      if (!verified) return null;
+      return { env: env as CloudflareEnv, apiKeyId: verified.apiKeyId, oauth: true };
+    } catch {
+      return null; // oauth 表未迁移等：按未授权处理
+    }
+  }
+  const row = await apiKeyDB.verify(env as CloudflareEnv, raw);
   if (!row) return null;
-  return { env: env as CloudflareEnv, apiKeyId: row.id as number };
+  return { env: env as CloudflareEnv, apiKeyId: row.id as number, oauth: false };
 }
 
 export default async function mcpHandler(req: NextApiRequest, res: NextApiResponse) {
@@ -373,7 +402,12 @@ export default async function mcpHandler(req: NextApiRequest, res: NextApiRespon
 
   const auth = await authenticate(req);
   if (!auth) {
-    return res.status(401).json({ error: 'Unauthorized: 需要有效的 API Key（Authorization: Bearer <key>）' });
+    const host = req.headers.host || 'alle.zzm773.workers.dev';
+    res.setHeader(
+      'WWW-Authenticate',
+      `Bearer resource_metadata="https://${host}/.well-known/oauth-protected-resource"`,
+    );
+    return res.status(401).json({ error: 'Unauthorized: 需要有效的 API Key 或 OAuth token' });
   }
 
   let body: { jsonrpc?: string; id?: string | number | null; method?: string; params?: Record<string, unknown> };
@@ -435,6 +469,8 @@ export default async function mcpHandler(req: NextApiRequest, res: NextApiRespon
           supportedVersions: [EVENTS_PROTOCOL_VERSION, PROTOCOL_VERSION],
           capabilities: {
             tools: {},
+            // 规范声明在 extensions；顶层 events 是 ChatGPT 读的早期草案形态，兼容并报
+            events: { listChanged: false },
             extensions: { [EVENTS_EXTENSION_ID]: { listChanged: false } },
           },
           instructions:
@@ -451,6 +487,8 @@ export default async function mcpHandler(req: NextApiRequest, res: NextApiRespon
           protocolVersion: PROTOCOL_VERSION,
           capabilities: {
             tools: {},
+            // 规范声明在 extensions；顶层 events 是 ChatGPT 读的早期草案形态，兼容并报
+            events: { listChanged: false },
             extensions: { [EVENTS_EXTENSION_ID]: { listChanged: false } },
           },
           serverInfo: { name: 'alle-mail', version: '1.1.0' },
@@ -469,6 +507,15 @@ export default async function mcpHandler(req: NextApiRequest, res: NextApiRespon
             });
           }
           const p = params as Record<string, unknown>;
+          if (auth.oauth) {
+            const args = { ...((p.arguments as Record<string, unknown>) || {}) };
+            const rcpt = typeof args.recipient === 'string' ? args.recipient.trim().toLowerCase() : '';
+            if (rcpt && rcpt !== TEST_RECIPIENT) {
+              return fail(-32602, `OAuth 测试范围只允许 recipient=${TEST_RECIPIENT}`);
+            }
+            args.recipient = TEST_RECIPIENT;
+            p.arguments = args;
+          }
           const result =
             method === 'events/poll'
               ? await pollEvents(auth.env, p)
@@ -482,10 +529,13 @@ export default async function mcpHandler(req: NextApiRequest, res: NextApiRespon
         }
       }
       case 'tools/list':
-        return ok({ tools: TOOLS });
+        return ok({ tools: auth.oauth ? TOOLS.filter((t) => t.name === 'get_email') : TOOLS });
       case 'tools/call': {
         const { name, arguments: args } = params as { name: string; arguments: Record<string, unknown> };
         if (!name) return fail(-32602, '缺少工具名');
+        if (auth.oauth && name !== 'get_email') {
+          return ok(errResult(`OAuth 测试范围只允许 get_email（仅 ${TEST_RECIPIENT} 的邮件）`));
+        }
         try {
           const result = await callTool(name, args || {}, auth);
           return ok(result);
