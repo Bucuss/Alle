@@ -58,6 +58,8 @@ export interface EventFilter {
   from_contains?: string;
   subject_contains?: string;
   email_type?: string;
+  /** payload 是否带主题；缺省 false（主题可能含验证码等敏感信息，需显式开启） */
+  include_subject?: boolean;
 }
 
 /** dispatch 入口接受的邮件形态（store.ts 的 Email 对象子集） */
@@ -146,6 +148,11 @@ export function listEventTypes(): Record<string, unknown>[] {
             enum: [...EMAIL_TYPES],
             description: 'AI 提取类型过滤',
           },
+          include_subject: {
+            type: 'boolean',
+            default: false,
+            description: 'payload 是否包含主题；默认不包含（主题可能含敏感信息），显式传 true 才带',
+          },
         },
       },
       payloadSchema: {
@@ -175,6 +182,13 @@ export function normalizeArguments(input: unknown): EventFilter {
   }
   const out: EventFilter = {};
   for (const [key, value] of Object.entries(input as Record<string, unknown>)) {
+    if (key === 'include_subject') {
+      if (typeof value !== 'boolean') {
+        throw invalidParams('include_subject 必须是布尔值');
+      }
+      if (value) out.include_subject = true; // false 等同未设置（默认关）
+      continue;
+    }
     if (!['recipient', 'from_contains', 'subject_contains', 'email_type'].includes(key)) {
       throw invalidParams(`未知过滤参数: ${key}`);
     }
@@ -186,7 +200,7 @@ export function normalizeArguments(input: unknown): EventFilter {
     if (key === 'email_type' && !(EMAIL_TYPES as readonly string[]).includes(v)) {
       throw invalidParams(`email_type 不在枚举内: ${value}`);
     }
-    out[key as keyof EventFilter] = v;
+    out[key as 'recipient' | 'from_contains' | 'subject_contains' | 'email_type'] = v;
   }
   return out;
 }
@@ -478,21 +492,27 @@ function rowToEmail(row: DbRow): EventEmailInput {
   };
 }
 
-export function buildOccurrence(email: EventEmailInput, cursorId: number, nowMs: number) {
+export function buildOccurrence(
+  email: EventEmailInput,
+  cursorId: number,
+  nowMs: number,
+  includeSubject = false,
+) {
+  const data: Record<string, unknown> = {
+    email_id: email.id,
+    message_id: email.messageId,
+    from: email.fromAddress,
+    from_name: email.fromName,
+    to: email.toAddress,
+    email_type: email.emailType,
+    received_at: email.receivedAt,
+  };
+  if (includeSubject) data.subject = email.title;
   return {
     eventId: `evt_email_${email.id}`,
     name: EMAIL_RECEIVED,
     timestamp: email.receivedAt || new Date(nowMs).toISOString(),
-    data: {
-      email_id: email.id,
-      message_id: email.messageId,
-      from: email.fromAddress,
-      from_name: email.fromName,
-      to: email.toAddress,
-      subject: email.title,
-      email_type: email.emailType,
-      received_at: email.receivedAt,
-    },
+    data,
     cursor: encodeCursor(cursorId),
   };
 }
@@ -561,7 +581,7 @@ export async function pollEvents(
   const batch = hasMore ? rows.slice(0, maxEvents) : rows;
   const events = batch.map((r) => {
     const email = rowToEmail(r);
-    const occ = buildOccurrence(email, email.id, now);
+    const occ = buildOccurrence(email, email.id, now, filter.include_subject === true);
     // poll 的 cursor 在响应层，事件内不带
     return { eventId: occ.eventId, name: occ.name, timestamp: occ.timestamp, data: occ.data };
   });
@@ -708,10 +728,11 @@ async function enqueueDelivery(
   subId: string,
   email: EventEmailInput,
   now: number,
+  includeSubject = false,
 ): Promise<DeliveryRow | null> {
   const nowIso = new Date(now).toISOString();
   const id = `msg_${randomToken(18)}`;
-  const payload = buildOccurrence(email, email.id, now);
+  const payload = buildOccurrence(email, email.id, now, includeSubject);
   const res = await env.DB.prepare(
     `INSERT OR IGNORE INTO event_deliveries
        (id, subscription_id, email_id, payload_json, status, attempts, next_attempt_at, last_error, created_at, updated_at)
@@ -751,7 +772,7 @@ export async function dispatchEmailEvent(
         continue;
       }
       if (!matchesFilter(filter, email)) continue;
-      const delivery = await enqueueDelivery(env, sub.id, email, now);
+      const delivery = await enqueueDelivery(env, sub.id, email, now, filter.include_subject === true);
       if (delivery) await attemptDelivery(env, delivery, sub, opts);
     }
   } catch (e) {
@@ -989,7 +1010,7 @@ export async function subscribeWebhook(
     const rows = (results || []) as DbRow[];
     if (rows.length > REPLAY_LIMIT) truncated = true;
     for (const row of rows.slice(0, REPLAY_LIMIT)) {
-      await enqueueDelivery(env, subId, rowToEmail(row), now);
+      await enqueueDelivery(env, subId, rowToEmail(row), now, filter.include_subject === true);
     }
   }
 

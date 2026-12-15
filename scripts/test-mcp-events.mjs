@@ -119,6 +119,13 @@ await test('参数规范化 + canonical JSON', () => {
   assert.throws(() => ev.normalizeArguments({ bogus: 'x' }), (e) => e.code === -32602);
   assert.throws(() => ev.normalizeArguments({ email_type: 'nope' }), (e) => e.code === -32602);
   assert.throws(() => ev.normalizeArguments({ recipient: 42 }), (e) => e.code === -32602);
+  // include_subject：默认关，false 等同未设置，true 才保留，非布尔报错
+  assert.deepEqual(ev.normalizeArguments({ include_subject: false }), {});
+  assert.deepEqual(ev.normalizeArguments({ include_subject: true }), { include_subject: true });
+  assert.throws(() => ev.normalizeArguments({ include_subject: 'yes' }), (e) => e.code === -32602);
+  const email = { id: 1, messageId: null, fromAddress: 'a@b.com', fromName: null, toAddress: 'me@gear4ai.com', recipient: null, title: 'Secret 123', receivedAt: null, emailType: null };
+  assert.equal('subject' in ev.buildOccurrence(email, 1, NOW).data, false);
+  assert.equal(ev.buildOccurrence(email, 1, NOW, true).data.subject, 'Secret 123');
 });
 
 // ---------- Poll ----------
